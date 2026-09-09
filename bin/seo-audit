@@ -1,0 +1,849 @@
+#!/usr/bin/env python3
+"""seo-audit: on-site SEO crawl and issue report, Screaming Frog style, from the shell.
+
+  seo-audit crawl https://example.com --out out/example            own crawler (free, works on private sites)
+  seo-audit dataforseo https://example.com --out out/example-dfs   DataForSEO OnPage crawl (paid, public sites)
+  seo-audit compare out/example out/example-dfs                    what did one engine find that the other missed
+  seo-audit report out/example                                     regenerate report.md from pages.csv/issues.csv
+
+Every run writes to --out: pages.csv (one row per URL, one column per check), issues.csv (url, category,
+issue, severity, detail), summary.json and report.md. Standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import collections
+import concurrent.futures as cf
+import csv
+import gzip
+import hashlib
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import urllib.robotparser
+from html.parser import HTMLParser
+from pathlib import Path
+
+VERSION = "1.0.0"
+UA = f"Mozilla/5.0 (compatible; seo-audit/{VERSION}; +https://github.com/Totorore/seo-audit-cli-and-skill)"
+SECRETS = Path.home() / ".claude" / "secrets" / "env.sh"
+
+PAGE_COLS = [
+    "url", "status", "final_url", "redirects", "content_type", "size_bytes", "response_ms", "depth", "inlinks",
+    "indexable", "indexability_reason", "title", "title_len", "meta_description", "meta_description_len",
+    "h1", "h1_count", "h2_count", "canonical", "canonical_type", "meta_robots", "x_robots", "lang", "viewport",
+    "og_title", "og_description", "og_image", "jsonld_types", "hreflang_count", "images", "images_missing_alt",
+    "internal_links", "external_links", "word_count", "text_hash", "in_sitemap", "mixed_content", "url_issues", "found_on",
+]
+ISSUE_COLS = ["url", "category", "issue", "severity", "detail"]
+
+# Thresholds (Screaming Frog defaults, more or less)
+TITLE_MIN, TITLE_MAX = 30, 60
+DESC_MIN, DESC_MAX = 70, 155
+THIN_WORDS = 200
+
+
+# ---------------------------------------------------------------- HTML parsing
+
+class PageParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.title = ""
+        self.metas: list[dict] = []
+        self.links: list[dict] = []          # href, rel, text
+        self.hrefs_all: list[str] = []
+        self.headings: dict[str, list[str]] = collections.defaultdict(list)
+        self.images: list[dict] = []
+        self.canonical = None
+        self.hreflang = 0
+        self.lang = None
+        self.jsonld: list[str] = []
+        self.text_parts: list[str] = []
+        self.resources: list[str] = []      # src/href of scripts, styles, images, iframes
+        self._stack: list[str] = []
+        self._in_title = False
+        self._in_jsonld = False
+        self._cur_heading = None
+        self._skip = 0  # inside script/style/noscript
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "html" and a.get("lang"):
+            self.lang = a["lang"]
+        elif tag == "title":
+            self._in_title = True
+        elif tag == "meta":
+            self.metas.append(a)
+        elif tag == "link":
+            rel = (a.get("rel") or "").lower()
+            if "canonical" in rel:
+                self.canonical = a.get("href")
+            if "alternate" in rel and a.get("hreflang"):
+                self.hreflang += 1
+            if "stylesheet" in rel and a.get("href"):
+                self.resources.append(a["href"])
+        elif tag == "a":
+            href = a.get("href")
+            if href:
+                self.links.append({"href": href, "rel": (a.get("rel") or "").lower(), "text": ""})
+                self._stack.append("a")
+        elif tag == "img":
+            self.images.append({"src": a.get("src") or a.get("data-src") or "", "alt": a.get("alt")})
+            if a.get("src"):
+                self.resources.append(a["src"])
+        elif tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self._cur_heading = tag
+            self.headings[tag].append("")
+        elif tag == "script":
+            if (a.get("type") or "").lower() == "application/ld+json":
+                self._in_jsonld = True
+                self.jsonld.append("")
+            else:
+                self._skip += 1
+            if a.get("src"):
+                self.resources.append(a["src"])
+        elif tag in ("style", "noscript", "template", "svg"):
+            self._skip += 1
+        elif tag == "iframe" and a.get("src"):
+            self.resources.append(a["src"])
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self._in_title = False
+        elif tag == "a" and self._stack and self._stack[-1] == "a":
+            self._stack.pop()
+        elif tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self._cur_heading = None
+        elif tag == "script":
+            if self._in_jsonld:
+                self._in_jsonld = False
+            elif self._skip:
+                self._skip -= 1
+        elif tag in ("style", "noscript", "template", "svg") and self._skip:
+            self._skip -= 1
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title += data
+        elif self._in_jsonld:
+            self.jsonld[-1] += data
+        elif self._skip:
+            return
+        else:
+            if self._cur_heading:
+                self.headings[self._cur_heading][-1] += data
+            if self._stack and self.links:
+                self.links[-1]["text"] += data
+            if data.strip():
+                self.text_parts.append(data)
+
+
+def meta_get(metas: list[dict], name: str) -> str | None:
+    for m in metas:
+        if (m.get("name") or m.get("property") or m.get("http-equiv") or "").lower() == name.lower():
+            return (m.get("content") or "").strip()
+    return None
+
+
+# ---------------------------------------------------------------- URL helpers
+
+ALIASES: dict[str, str] = {}   # alias host -> crawl netloc (for auditing a local copy whose canonicals/sitemap name the live host)
+ALIAS_SCHEME = "https"
+
+
+def normalise(url: str) -> str:
+    u = urllib.parse.urlsplit(url.strip())
+    netloc, scheme = u.netloc.lower(), u.scheme.lower()
+    if netloc.removeprefix("www.") in ALIASES:
+        netloc = ALIASES[netloc.removeprefix("www.")]
+        scheme = ALIAS_SCHEME
+    path = re.sub(r"/{2,}", "/", u.path) or "/"
+    return urllib.parse.urlunsplit((scheme, netloc, path, u.query, ""))
+
+
+def same_site(url: str, root_host: str) -> bool:
+    h = urllib.parse.urlsplit(url).netloc.lower()
+    return h == root_host or h == "www." + root_host or "www." + h == root_host or h.removeprefix("www.") in ALIASES
+
+
+def url_issues(url: str) -> list[str]:
+    u = urllib.parse.urlsplit(url)
+    out = []
+    if re.search(r"[A-Z]", u.path):
+        out.append("uppercase")
+    if "_" in u.path:
+        out.append("underscore")
+    if u.query:
+        out.append("parameters")
+    if len(url) > 115:
+        out.append("long")
+    if re.search(r"[^\x00-\x7f]", url):
+        out.append("non-ascii")
+    if "//" in u.path:
+        out.append("double-slash")
+    return out
+
+
+# ---------------------------------------------------------------- fetching
+
+def fetch(url: str, timeout: float, method: str = "GET") -> dict:
+    """Follow redirects manually to record the chain. Returns dict with status, final_url, redirects, body, headers, ms."""
+    chain = []
+    cur = url
+    t0 = time.time()
+    for _ in range(10):
+        req = urllib.request.Request(cur, method=method, headers={"User-Agent": UA, "Accept": "text/html,*/*;q=0.8", "Accept-Encoding": "gzip"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                body = r.read() if method == "GET" else b""
+                if r.headers.get("Content-Encoding") == "gzip":
+                    try:
+                        body = gzip.decompress(body)
+                    except OSError:
+                        pass
+                return {"status": r.status, "final_url": cur, "redirects": chain, "body": body,
+                        "headers": {k.lower(): v for k, v in r.headers.items()}, "ms": int((time.time() - t0) * 1000)}
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
+                nxt = urllib.parse.urljoin(cur, e.headers["Location"])
+                chain.append(f"{e.code} {nxt}")
+                cur = nxt
+                continue
+            return {"status": e.code, "final_url": cur, "redirects": chain, "body": b"",
+                    "headers": {k.lower(): v for k, v in e.headers.items()}, "ms": int((time.time() - t0) * 1000)}
+        except Exception as e:  # DNS, timeout, TLS
+            return {"status": 0, "final_url": cur, "redirects": chain, "body": b"", "headers": {}, "ms": int((time.time() - t0) * 1000), "error": str(e)[:120]}
+    return {"status": 0, "final_url": cur, "redirects": chain, "body": b"", "headers": {}, "ms": int((time.time() - t0) * 1000), "error": "too many redirects"}
+
+
+def load_sitemap(url: str, timeout: float, seen: set | None = None) -> list[str]:
+    seen = seen if seen is not None else set()
+    if url in seen or len(seen) > 50:
+        return []
+    seen.add(url)
+    r = fetch(url, timeout)
+    if r["status"] != 200:
+        return []
+    body = r["body"]
+    if url.endswith(".gz"):
+        try:
+            body = gzip.decompress(body)
+        except OSError:
+            pass
+    text = body.decode("utf-8", "replace")
+    locs = re.findall(r"<loc>\s*(.*?)\s*</loc>", text)
+    if "<sitemapindex" in text:
+        out = []
+        for s in locs:
+            out += load_sitemap(html.unescape(s), timeout, seen)
+        return out
+    return [html.unescape(l) for l in locs]
+
+
+# ---------------------------------------------------------------- crawler
+
+def analyse(url: str, r: dict, root_host: str) -> tuple[dict, list[str]]:
+    """Build the page row and return (row, internal_link_targets)."""
+    row = {c: "" for c in PAGE_COLS}
+    row.update(url=url, status=r["status"], final_url=r["final_url"], redirects=" > ".join(r["redirects"]),
+               content_type=r["headers"].get("content-type", "").split(";")[0], size_bytes=len(r["body"]), response_ms=r["ms"],
+               x_robots=r["headers"].get("x-robots-tag", ""), url_issues=",".join(url_issues(url)))
+    if r["status"] != 200 or "html" not in row["content_type"]:
+        row["indexable"] = "no"
+        row["indexability_reason"] = f"status {r['status']}" if r["status"] != 200 else "non-html"
+        return row, []
+    p = PageParser()
+    try:
+        p.feed(r["body"].decode("utf-8", "replace"))
+    except Exception:
+        pass
+    title = " ".join(p.title.split())
+    desc = meta_get(p.metas, "description") or ""
+    robots = (meta_get(p.metas, "robots") or "").lower()
+    h1s = [" ".join(h.split()) for h in p.headings.get("h1", [])]
+    text = " ".join(" ".join(p.text_parts).split())
+    words = len(text.split())
+    canonical = urllib.parse.urljoin(url, p.canonical) if p.canonical else ""
+    canon_type = ""
+    if canonical:
+        canon_type = "self" if normalise(canonical) == normalise(r["final_url"]) or normalise(canonical) == normalise(url) else "other"
+    noindex = "noindex" in robots or "noindex" in row["x_robots"].lower()
+    internal, external, mixed = [], 0, 0
+    for l in p.links:
+        href = l["href"].strip()
+        if not href or href.startswith(("#", "mailto:", "tel:", "javascript:", "data:")):
+            continue
+        absu = urllib.parse.urljoin(r["final_url"], href)
+        if absu.startswith(("http://", "https://")):
+            if same_site(absu, root_host):
+                internal.append(normalise(absu))
+            else:
+                external += 1
+    if r["final_url"].startswith("https://"):
+        for res in p.resources:
+            if res.startswith("http://"):
+                mixed += 1
+    types = []
+    for block in p.jsonld:
+        try:
+            d = json.loads(block)
+            items = d if isinstance(d, list) else [d]
+            for it in items:
+                if isinstance(it, dict):
+                    t = it.get("@type")
+                    types += t if isinstance(t, list) else [t] if t else []
+        except json.JSONDecodeError:
+            types.append("invalid-jsonld")
+    row.update(
+        indexable="no" if (noindex or canon_type == "other") else "yes",
+        indexability_reason="noindex" if noindex else ("canonicalised" if canon_type == "other" else ""),
+        title=title, title_len=len(title), meta_description=desc, meta_description_len=len(desc),
+        h1=" | ".join(h1s), h1_count=len(h1s), h2_count=len(p.headings.get("h2", [])),
+        canonical=canonical, canonical_type=canon_type, meta_robots=robots, lang=p.lang or "",
+        viewport="yes" if meta_get(p.metas, "viewport") else "no",
+        og_title="yes" if meta_get(p.metas, "og:title") else "no", og_description="yes" if meta_get(p.metas, "og:description") else "no",
+        og_image="yes" if meta_get(p.metas, "og:image") else "no", jsonld_types=",".join(sorted(set(types))), hreflang_count=p.hreflang,
+        images=len(p.images), images_missing_alt=sum(1 for i in p.images if i["alt"] is None or not i["alt"].strip()),
+        internal_links=len(internal), external_links=external, word_count=words,
+        text_hash=hashlib.md5(text.encode()).hexdigest()[:12] if words else "", mixed_content=mixed,
+    )
+    return row, internal
+
+
+def crawl(a) -> None:
+    global ALIAS_SCHEME
+    start_split = urllib.parse.urlsplit(a.url.strip())
+    ALIAS_SCHEME = start_split.scheme.lower()
+    for h in a.alias or []:
+        ALIASES[h.lower().removeprefix("www.")] = start_split.netloc.lower()
+    start = normalise(a.url)
+    root_host = urllib.parse.urlsplit(start).netloc.lower().removeprefix("www.")
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    base = f"{urllib.parse.urlsplit(start).scheme}://{urllib.parse.urlsplit(start).netloc}"
+
+    rp = urllib.robotparser.RobotFileParser()
+    robots_txt = fetch(base + "/robots.txt", a.timeout)
+    robots_ok = robots_txt["status"] == 200
+    if robots_ok:
+        rp.parse(robots_txt["body"].decode("utf-8", "replace").splitlines())
+    sitemap_urls: list[str] = []
+    if a.sitemap != "none":
+        candidates = [a.sitemap] if a.sitemap != "auto" else []
+        if a.sitemap == "auto":
+            if robots_ok:
+                candidates += re.findall(r"(?im)^sitemap:\s*(\S+)", robots_txt["body"].decode("utf-8", "replace"))
+            candidates += [base + "/sitemap.xml", base + "/sitemap_index.xml", base + "/sitemap-index.xml"]
+        seen_sm: set = set()
+        for c in candidates:
+            sitemap_urls += load_sitemap(c, a.timeout, seen_sm)
+            if sitemap_urls and a.sitemap == "auto":
+                break
+    sitemap_set = {normalise(u) for u in sitemap_urls}
+
+    queue: collections.deque = collections.deque([(start, 0, "")])
+    if a.seed_sitemap:
+        for u in sitemap_urls:
+            if same_site(u, root_host):
+                queue.append((normalise(u), 1, "sitemap"))
+    seen = {start}
+    rows: dict[str, dict] = {}
+    inlinks: collections.Counter = collections.Counter()
+    link_targets: dict[str, list[str]] = {}
+    started = time.time()
+
+    def work(item):
+        u, depth, found_on = item
+        if robots_ok and not rp.can_fetch("*", u):
+            return u, depth, found_on, None, []
+        r = fetch(u, a.timeout)
+        row, internal = analyse(u, r, root_host)
+        row["depth"] = depth
+        row["found_on"] = found_on
+        return u, depth, found_on, row, internal
+
+    with cf.ThreadPoolExecutor(max_workers=a.workers) as ex:
+        while queue and len(rows) < a.max_pages:
+            batch = []
+            while queue and len(batch) < a.workers * 2 and len(rows) + len(batch) < a.max_pages:
+                batch.append(queue.popleft())
+            for u, depth, found_on, row, internal in ex.map(work, batch):
+                if row is None:
+                    rows[u] = {**{c: "" for c in PAGE_COLS}, "url": u, "status": "blocked", "indexable": "no", "indexability_reason": "robots.txt", "depth": depth, "found_on": found_on}
+                    continue
+                rows[u] = row
+                link_targets[u] = internal
+                for t in internal:
+                    inlinks[t] += 1
+                    if t not in seen and same_site(t, root_host) and depth < a.depth:
+                        seen.add(t)
+                        queue.append((t, depth + 1, u))
+                if a.delay:
+                    time.sleep(a.delay)
+            print(f"\rcrawled {len(rows)} pages, {len(queue)} queued", end="", file=sys.stderr, flush=True)
+    print(file=sys.stderr)
+
+    for u, row in rows.items():
+        row["inlinks"] = inlinks.get(u, 0)
+        row["in_sitemap"] = "yes" if u in sitemap_set else ("no" if sitemap_set else "")
+    # link targets that were never fetched (queue cut by max_pages/depth) get a HEAD check for broken-link detection
+    unknown = {t for ts in link_targets.values() for t in ts if t not in rows}
+    if unknown and a.check_unfetched:
+        print(f"checking {len(unknown)} linked-but-uncrawled URLs", file=sys.stderr)
+        with cf.ThreadPoolExecutor(max_workers=a.workers) as ex:
+            for t, r in zip(unknown, ex.map(lambda x: fetch(x, a.timeout, "HEAD"), unknown)):
+                rows[t] = {**{c: "" for c in PAGE_COLS}, "url": t, "status": r["status"], "final_url": r["final_url"], "redirects": " > ".join(r["redirects"]), "inlinks": inlinks.get(t, 0), "depth": "", "found_on": "uncrawled", "indexable": "", "in_sitemap": "yes" if t in sitemap_set else ("no" if sitemap_set else "")}
+    missing_from_crawl = [u for u in sitemap_set if u not in rows]
+    issues = find_issues(rows, link_targets, sitemap_set, robots_ok, bool(sitemap_urls), missing_from_crawl)
+    summary = {
+        "engine": "seo-audit-crawler", "version": VERSION, "start_url": start, "crawled": len([r for r in rows.values() if r.get("found_on") != "uncrawled"]),
+        "duration_s": int(time.time() - started), "robots_txt": robots_ok, "sitemap_urls": len(sitemap_set),
+        "sitemap_urls_not_crawled": len(missing_from_crawl), "issues": len(issues),
+        "issue_counts": collections.Counter(f"{i['category']}: {i['issue']}" for i in issues).most_common(),
+        "when": time.strftime("%Y-%m-%d %H:%M"),
+    }
+    write_outputs(out, list(rows.values()), issues, summary)
+
+
+# ---------------------------------------------------------------- issues
+
+def find_issues(rows: dict[str, dict], link_targets: dict[str, list[str]], sitemap_set: set, robots_ok: bool, has_sitemap: bool, missing_from_crawl: list[str]) -> list[dict]:
+    issues: list[dict] = []
+
+    def add(url, category, issue, severity, detail=""):
+        issues.append({"url": url, "category": category, "issue": issue, "severity": severity, "detail": str(detail)[:200]})
+
+    if not robots_ok:
+        add("", "site", "robots.txt missing", "low")
+    if not has_sitemap:
+        add("", "site", "XML sitemap missing", "medium")
+    for u in missing_from_crawl[:500]:
+        add(u, "sitemap", "in sitemap but not reachable by crawl (orphan or blocked)", "medium")
+
+    html_rows = [r for r in rows.values() if r.get("status") == 200 and "html" in str(r.get("content_type"))]
+    dup = lambda key: collections.Counter(r[key] for r in html_rows if r.get(key))  # noqa: E731
+    dup_title, dup_desc, dup_h1, dup_text = dup("title"), dup("meta_description"), dup("h1"), dup("text_hash")
+
+    for r in rows.values():
+        u, st = r["url"], r.get("status")
+        if st == "blocked":
+            add(u, "response", "blocked by robots.txt", "info")
+            continue
+        if isinstance(st, int):
+            if st == 0:
+                add(u, "response", "no response (timeout/DNS/TLS)", "high", r.get("redirects", ""))
+            elif st >= 500:
+                add(u, "response", f"server error {st}", "high")
+            elif st >= 400:
+                add(u, "response", f"client error {st}", "high" if r.get("inlinks", 0) else "medium", f"inlinks={r.get('inlinks', 0)}")
+            if r.get("redirects"):
+                hops = r["redirects"].count(">") + 1
+                add(u, "response", "redirect chain" if hops > 1 else "redirects", "medium" if hops > 1 else "low", r["redirects"])
+        if r.get("in_sitemap") == "yes":
+            if isinstance(st, int) and st != 200:
+                add(u, "sitemap", f"in sitemap but returns {st}", "medium")
+            elif r.get("indexable") == "no" and r.get("indexability_reason"):
+                add(u, "sitemap", f"in sitemap but not indexable ({r['indexability_reason']})", "medium")
+            elif r.get("found_on") == "sitemap" and not r.get("inlinks"):
+                add(u, "sitemap", "orphan page (in sitemap, no internal links point to it)", "medium")
+        if st != 200 or "html" not in str(r.get("content_type")):
+            continue
+        if r.get("in_sitemap") == "no" and r.get("indexable") == "yes" and sitemap_set:
+            add(u, "sitemap", "indexable page not in sitemap", "low")
+        t, tl = r.get("title", ""), r.get("title_len", 0)
+        if not t:
+            add(u, "title", "missing", "high")
+        else:
+            if dup_title[t] > 1:
+                add(u, "title", "duplicate", "medium", f"{dup_title[t]} pages: {t[:80]}")
+            if tl > TITLE_MAX:
+                add(u, "title", f"over {TITLE_MAX} characters", "low", f"{tl} chars")
+            elif tl < TITLE_MIN:
+                add(u, "title", f"under {TITLE_MIN} characters", "low", f"{tl} chars")
+            if r.get("h1") and t.strip().lower() == r["h1"].strip().lower():
+                add(u, "title", "same as H1", "info")
+        d, dl = r.get("meta_description", ""), r.get("meta_description_len", 0)
+        if not d:
+            add(u, "meta description", "missing", "medium")
+        else:
+            if dup_desc[d] > 1:
+                add(u, "meta description", "duplicate", "medium", f"{dup_desc[d]} pages")
+            if dl > DESC_MAX:
+                add(u, "meta description", f"over {DESC_MAX} characters", "low", f"{dl} chars")
+            elif dl < DESC_MIN:
+                add(u, "meta description", f"under {DESC_MIN} characters", "low", f"{dl} chars")
+        hc = r.get("h1_count", 0)
+        if hc == 0:
+            add(u, "h1", "missing", "medium")
+        elif hc > 1:
+            add(u, "h1", "multiple", "low", f"{hc} H1 tags")
+        elif dup_h1[r["h1"]] > 1:
+            add(u, "h1", "duplicate", "low", f"{dup_h1[r['h1']]} pages")
+        if not r.get("canonical"):
+            add(u, "canonical", "missing", "medium")
+        elif r.get("canonical_type") == "other":
+            add(u, "canonical", "canonicalised to another URL", "info", r["canonical"])
+        if r.get("indexability_reason") == "noindex":
+            add(u, "indexability", "noindex", "info", r.get("meta_robots") or r.get("x_robots"))
+        if r.get("images_missing_alt", 0):
+            add(u, "images", "missing alt text", "low", f"{r['images_missing_alt']} of {r['images']} images")
+        if r.get("word_count", 0) < THIN_WORDS and r.get("indexable") == "yes":
+            add(u, "content", f"thin content (under {THIN_WORDS} words)", "low", f"{r.get('word_count')} words")
+        if r.get("text_hash") and dup_text[r["text_hash"]] > 1:
+            add(u, "content", "duplicate body text", "medium", f"{dup_text[r['text_hash']]} pages identical")
+        if not r.get("lang"):
+            add(u, "html", "missing lang attribute", "low")
+        if r.get("viewport") == "no":
+            add(u, "html", "missing viewport meta", "medium")
+        if r.get("og_title") == "no" or r.get("og_description") == "no" or r.get("og_image") == "no":
+            add(u, "social", "incomplete Open Graph tags", "info", f"title={r.get('og_title')} description={r.get('og_description')} image={r.get('og_image')}")
+        if "invalid-jsonld" in str(r.get("jsonld_types")):
+            add(u, "structured data", "invalid JSON-LD", "medium")
+        if r.get("mixed_content", 0):
+            add(u, "security", "mixed content (http resources on https page)", "medium", f"{r['mixed_content']} resources")
+        if r.get("inlinks", 0) <= 1 and r.get("depth", 0) not in ("", 0) and r.get("indexable") == "yes":
+            add(u, "links", "only one internal link points here", "low")
+        if r.get("url_issues"):
+            add(u, "url", "url format", "info", r["url_issues"])
+        if r.get("size_bytes", 0) > 3_000_000:
+            add(u, "performance", "HTML over 3 MB", "medium", f"{r['size_bytes']} bytes")
+        if isinstance(r.get("response_ms"), int) and r["response_ms"] > 3000:
+            add(u, "performance", "slow response (over 3 s)", "medium", f"{r['response_ms']} ms")
+    # broken / redirecting internal links, attributed to the linking page
+    for src, targets in link_targets.items():
+        for t in set(targets):
+            tr = rows.get(t)
+            if not tr:
+                continue
+            st = tr.get("status")
+            if isinstance(st, int) and (st >= 400 or st == 0):
+                add(src, "links", "internal link to broken page", "high", f"{t} -> {st}")
+            elif isinstance(st, int) and tr.get("redirects"):
+                add(src, "links", "internal link to redirect", "low", f"{t} -> {tr.get('final_url')}")
+    return issues
+
+
+# ---------------------------------------------------------------- outputs
+
+def write_outputs(out: Path, pages: list[dict], issues: list[dict], summary: dict) -> None:
+    with (out / "pages.csv").open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=PAGE_COLS, extrasaction="ignore")
+        w.writeheader()
+        for r in pages:
+            w.writerow(r)
+    with (out / "issues.csv").open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=ISSUE_COLS)
+        w.writeheader()
+        w.writerows(issues)
+    (out / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    (out / "report.md").write_text(render_report(pages, issues, summary), encoding="utf-8")
+    print(f"wrote {out}/pages.csv ({len(pages)} rows), issues.csv ({len(issues)} rows), summary.json, report.md")
+    sev = collections.Counter(i["severity"] for i in issues)
+    print(f"issues: high={sev.get('high', 0)} medium={sev.get('medium', 0)} low={sev.get('low', 0)} info={sev.get('info', 0)}")
+
+
+def render_report(pages: list[dict], issues: list[dict], summary: dict) -> str:
+    sev_order = {"high": 0, "medium": 1, "low": 2, "info": 3}
+    groups: dict[tuple, list[dict]] = collections.defaultdict(list)
+    for i in issues:
+        groups[(i["severity"], i["category"], i["issue"])].append(i)
+    lines = [f"# On-site SEO audit: {summary.get('start_url') or summary.get('target', '')}", "",
+             f"Engine: {summary.get('engine')} · {summary.get('when')} · pages: {summary.get('crawled')} · issues: {len(issues)}", ""]
+    if summary.get("cost_usd") is not None:
+        lines.append(f"Cost: {summary['cost_usd']:.4f} USD")
+        lines.append("")
+    html_pages = [p for p in pages if p.get("status") == 200]
+    if html_pages:
+        avg_words = sum(int(p.get("word_count") or 0) for p in html_pages) // max(1, len(html_pages))
+        idx = sum(1 for p in html_pages if p.get("indexable") == "yes")
+        lines += ["## Overview", "", f"- 200 OK pages: {len(html_pages)}, indexable: {idx}",
+                  f"- average words per page: {avg_words}",
+                  f"- sitemap URLs: {summary.get('sitemap_urls', '-')}, not reachable by crawl: {summary.get('sitemap_urls_not_crawled', '-')}", ""]
+    lines += ["## Issues by severity", ""]
+    for (sev, cat, issue), items in sorted(groups.items(), key=lambda kv: (sev_order.get(kv[0][0], 9), -len(kv[1]))):
+        lines.append(f"### [{sev}] {cat}: {issue} ({len(items)})")
+        for it in items[:8]:
+            lines.append(f"- {it['url'] or '(site)'}{('  —  ' + it['detail']) if it['detail'] else ''}")
+        if len(items) > 8:
+            lines.append(f"- … and {len(items) - 8} more (see issues.csv)")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def read_dir(d: Path) -> tuple[list[dict], list[dict], dict]:
+    with (d / "pages.csv").open(encoding="utf-8") as f:
+        pages = list(csv.DictReader(f))
+    for p in pages:
+        for k in ("status", "word_count", "inlinks", "images", "images_missing_alt", "h1_count", "title_len", "meta_description_len", "response_ms", "size_bytes", "mixed_content"):
+            if p.get(k, "").lstrip("-").isdigit():
+                p[k] = int(p[k])
+    with (d / "issues.csv").open(encoding="utf-8") as f:
+        issues = list(csv.DictReader(f))
+    summary = json.loads((d / "summary.json").read_text(encoding="utf-8")) if (d / "summary.json").exists() else {}
+    return pages, issues, summary
+
+
+def cmd_report(a):
+    d = Path(a.dir)
+    pages, issues, summary = read_dir(d)
+    (d / "report.md").write_text(render_report(pages, issues, summary), encoding="utf-8")
+    print(f"wrote {d}/report.md")
+
+
+def cmd_compare(a):
+    pa, ia, sa = read_dir(Path(a.a))
+    pb, ib, sb = read_dir(Path(a.b))
+    key = lambda i: (normalise(i["url"]) if i["url"] else "", i["category"], i["issue"])  # noqa: E731
+    ka, kb = {key(i) for i in ia}, {key(i) for i in ib}
+    print(f"A: {a.a} ({sa.get('engine')}), {len(pa)} pages, {len(ia)} issues")
+    print(f"B: {a.b} ({sb.get('engine')}), {len(pb)} pages, {len(ib)} issues")
+    ua, ub = {normalise(p['url']) for p in pa}, {normalise(p['url']) for p in pb}
+    print(f"urls only in A: {len(ua - ub)}, only in B: {len(ub - ua)}, both: {len(ua & ub)}")
+    for label, only in (("issue types only in A", ka - kb), ("issue types only in B", kb - ka)):
+        c = collections.Counter((cat, iss) for _, cat, iss in only)
+        print(f"\n{label}: {len(only)} url-issues")
+        for (cat, iss), n in c.most_common(25):
+            print(f"  {n:5}  {cat}: {iss}")
+
+
+# ---------------------------------------------------------------- DataForSEO OnPage engine
+
+def dfs_auth() -> str:
+    login, pw = os.environ.get("DATAFORSEO_LOGIN"), os.environ.get("DATAFORSEO_PASSWORD")
+    if not (login and pw) and SECRETS.exists():
+        env = subprocess.run(["bash", "-c", f". '{SECRETS}' && printf '%s\\n%s' \"$DATAFORSEO_LOGIN\" \"$DATAFORSEO_PASSWORD\""], capture_output=True, text=True).stdout.split("\n")
+        login, pw = (env + ["", ""])[:2]
+    if not (login and pw):
+        sys.exit("error: DATAFORSEO_LOGIN / DATAFORSEO_PASSWORD not set")
+    return base64.b64encode(f"{login}:{pw}".encode()).decode()
+
+
+def dfs(path: str, body: list | None, auth: str) -> dict:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request("https://api.dataforseo.com" + path, data=data, method="POST" if data else "GET",
+                                 headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        d = json.load(r)
+    if d.get("status_code") != 20000:
+        sys.exit(f"error: DataForSEO {d.get('status_code')} {d.get('status_message')}")
+    return d
+
+
+def dfs_all(path: str, task_id: str, auth: str, extra: dict | None = None) -> tuple[list[dict], float]:
+    items, offset, cost = [], 0, 0.0
+    while True:
+        d = dfs(path, [{"id": task_id, "limit": 1000, "offset": offset, **(extra or {})}], auth)
+        cost += d.get("cost", 0) or 0
+        t = d["tasks"][0]
+        if t.get("status_code") != 20000:
+            break
+        res = (t.get("result") or [{}])[0]
+        got = res.get("items") or []
+        items += got
+        if len(got) < 1000 or len(items) >= 20000:
+            break
+        offset += 1000
+    return items, cost
+
+
+def cmd_dataforseo(a):
+    auth = dfs_auth()
+    start = normalise(a.url)
+    host = urllib.parse.urlsplit(start).netloc
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    task = {"target": host, "max_crawl_pages": a.max_pages, "start_url": start, "load_resources": True,
+            "enable_javascript": a.js, "enable_browser_rendering": a.js, "store_raw_html": False, "crawl_delay": a.crawl_delay,
+            "respect_sitemap": True, "custom_user_agent": UA[:150]}
+    if a.raw:
+        raw = json.loads(Path(a.raw).read_text(encoding="utf-8"))
+        pages, issues = dfs_normalise(raw["pages"], raw["duplicate_title"], raw["duplicate_description"], raw["redirect_chains"], raw["non_indexable"], raw["broken_resources"], raw["summary"])
+        old = json.loads((out / "summary.json").read_text()) if (out / "summary.json").exists() else {}
+        summary = {**old, "engine": "dataforseo-onpage", "version": VERSION, "start_url": start, "crawled": len(raw["pages"]), "issues": len(issues),
+                   "issue_counts": collections.Counter(f"{i['category']}: {i['issue']}" for i in issues).most_common(), "when": time.strftime("%Y-%m-%d %H:%M")}
+        write_outputs(out, pages, issues, summary)
+        return
+    if a.task_id:
+        task_id, cost = a.task_id, 0.0
+        print(f"reusing task {task_id}", file=sys.stderr)
+    else:
+        d = dfs("/v3/on_page/task_post", [task], auth)
+        cost = d.get("cost", 0) or 0
+        t = d["tasks"][0]
+        if t.get("status_code") not in (20000, 20100):
+            sys.exit(f"error: task_post {t.get('status_code')} {t.get('status_message')}")
+        task_id = t["id"]
+        print(f"task {task_id} posted for {host} (max {a.max_pages} pages)", file=sys.stderr)
+    started = time.time()
+    summary_res = None
+    while True:
+        d = dfs(f"/v3/on_page/summary/{task_id}", None, auth)
+        cost += d.get("cost", 0) or 0
+        res = (d["tasks"][0].get("result") or [None])[0]
+        if res and res.get("crawl_progress") == "finished":
+            summary_res = res
+            break
+        done = (res or {}).get("crawl_status", {}).get("pages_crawled", 0)
+        print(f"\rcrawling… {done} pages, {int(time.time() - started)} s", end="", file=sys.stderr, flush=True)
+        if time.time() - started > a.wait_max:
+            sys.exit(f"\nerror: crawl not finished after {a.wait_max} s; rerun later with --task-id {task_id}")
+        time.sleep(a.poll)
+    print(file=sys.stderr)
+    pages_raw, c1 = dfs_all("/v3/on_page/pages", task_id, auth)
+    dup_title, c2 = dfs_all("/v3/on_page/duplicate_tags", task_id, auth, {"type": "duplicate_title"})
+    dup_desc, c3 = dfs_all("/v3/on_page/duplicate_tags", task_id, auth, {"type": "duplicate_description"})
+    redirects, c4 = dfs_all("/v3/on_page/redirect_chains", task_id, auth)
+    nonidx, c5 = dfs_all("/v3/on_page/non_indexable", task_id, auth)
+    broken_res, c6 = dfs_all("/v3/on_page/resources", task_id, auth, {"filters": [["status_code", ">=", 400]]})
+    cost += c1 + c2 + c3 + c4 + c5 + c6
+    (out / "dataforseo-raw.json").write_text(json.dumps({"summary": summary_res, "pages": pages_raw, "duplicate_title": dup_title,
+                                                        "duplicate_description": dup_desc, "redirect_chains": redirects,
+                                                        "non_indexable": nonidx, "broken_resources": broken_res}, ensure_ascii=False), encoding="utf-8")
+    pages, issues = dfs_normalise(pages_raw, dup_title, dup_desc, redirects, nonidx, broken_res, summary_res)
+    summary = {"engine": "dataforseo-onpage", "version": VERSION, "start_url": start, "task_id": task_id, "crawled": len(pages_raw),
+               "duration_s": int(time.time() - started), "cost_usd": round(cost, 4), "onpage_score": (summary_res or {}).get("page_metrics", {}).get("onpage_score"),
+               "issues": len(issues), "issue_counts": collections.Counter(f"{i['category']}: {i['issue']}" for i in issues).most_common(),
+               "when": time.strftime("%Y-%m-%d %H:%M")}
+    write_outputs(out, pages, issues, summary)
+    print(f"cost: {cost:.4f} USD")
+
+
+DFS_PASS_FLAGS = {
+    # flag true = passes; false = issue
+    "seo_friendly_url": ("url", "url not seo friendly", "info"),
+    "seo_friendly_url_characters_check": ("url", "url has unfriendly characters", "info"),
+    "seo_friendly_url_dynamic_check": ("url", "dynamic url", "info"),
+    "seo_friendly_url_keywords_check": ("url", "url without keywords", "info"),
+    "seo_friendly_url_relative_length_check": ("url", "url too long", "info"),
+    "is_https": ("security", "served over http", "high"),
+}
+DFS_IGNORE = {"canonical", "from_sitemap", "is_www", "has_micromarkup", "has_html_doctype", "no_favicon_url", "has_meta_title", "is_link_relation_conflict_ok"}
+
+DFS_CHECK_MAP = {
+    # DataForSEO page check flag -> (category, issue, severity)
+    "no_title": ("title", "missing", "high"), "duplicate_title": ("title", "duplicate", "medium"), "title_too_long": ("title", "over 60 characters", "low"),
+    "title_too_short": ("title", "under 30 characters", "low"), "no_description": ("meta description", "missing", "medium"),
+    "duplicate_description": ("meta description", "duplicate", "medium"), "no_h1_tag": ("h1", "missing", "medium"),
+    "duplicate_meta_tags": ("meta", "duplicate meta tags on page", "low"), "no_image_alt": ("images", "missing alt text", "low"),
+    "no_image_title": ("images", "missing image title", "info"), "canonical_chain": ("canonical", "canonical chain", "medium"),
+    "canonical_to_broken": ("canonical", "canonical to broken page", "high"), "canonical_to_redirect": ("canonical", "canonical to redirect", "medium"),
+    "recursive_canonical": ("canonical", "recursive canonical", "medium"), "is_orphan_page": ("links", "orphan page", "medium"),
+    "low_content_rate": ("content", "low text to html ratio", "low"), "low_character_count": ("content", "thin content", "low"),
+    "high_character_count": ("content", "very long page", "info"), "low_readability_rate": ("content", "low readability", "info"),
+    "irrelevant_title": ("title", "title not relevant to content", "info"), "irrelevant_description": ("meta description", "not relevant to content", "info"),
+    "irrelevant_meta_keywords": ("meta", "irrelevant meta keywords", "info"), "seo_friendly_url": None,
+    "seo_friendly_url_characters_check": ("url", "url has unfriendly characters", "info"), "seo_friendly_url_dynamic_check": ("url", "dynamic url", "info"),
+    "seo_friendly_url_keywords_check": None, "seo_friendly_url_relative_length_check": ("url", "url too long", "info"),
+    "is_broken": ("response", "broken page", "high"), "is_4xx_code": ("response", "client error 4xx", "high"), "is_5xx_code": ("response", "server error 5xx", "high"),
+    "is_redirect": ("response", "redirects", "low"), "redirect_chain": ("response", "redirect chain", "medium"), "is_link_relation_conflict": ("links", "link relation conflict", "low"),
+    "meta_charset_consistency": ("html", "charset mismatch between header and page", "low"),
+    "no_doctype": ("html", "missing doctype", "low"), "no_encoding_meta_tag": ("html", "missing charset", "low"), "no_favicon": ("html", "missing favicon", "info"),
+    "https_to_http_links": ("security", "https page links to http", "medium"), "is_https": None, "is_http": ("security", "served over http", "high"),
+    "has_micromarkup": None, "has_micromarkup_errors": ("structured data", "structured data errors", "medium"), "has_render_blocking_resources": ("performance", "render-blocking resources", "low"),
+    "large_page_size": ("performance", "large page size", "medium"), "size_greater_than_3mb": ("performance", "HTML over 3 MB", "medium"),
+    "has_html_doctype": None, "is_www": None, "deprecated_html_tags": ("html", "deprecated html tags", "low"), "has_misspelling": ("content", "possible misspellings", "info"),
+    "no_content_encoding": ("performance", "no content encoding (gzip/br)", "low"), "high_waiting_time": ("performance", "slow server response", "medium"),
+    "high_loading_time": ("performance", "slow page load", "medium"), "flash": ("html", "flash content", "medium"), "frame": ("html", "uses frames", "low"),
+    "lorem_ipsum": ("content", "lorem ipsum text", "medium"), "has_meta_refresh_redirect": ("response", "meta refresh redirect", "medium"),
+    "meta_charset_consistency": ("html", "charset inconsistency", "low"), "no_favicon_url": None, "is_bad_url": ("url", "bad url", "medium"),
+}
+
+
+def dfs_normalise(pages_raw, dup_title, dup_desc, redirects, nonidx, broken_res, summary_res):
+    pages, issues = [], []
+
+    def add(url, category, issue, severity, detail=""):
+        issues.append({"url": url, "category": category, "issue": issue, "severity": severity, "detail": str(detail)[:200]})
+
+    for p in pages_raw:
+        meta = p.get("meta") or {}
+        checks = p.get("checks") or {}
+        htags = meta.get("htags") or {}
+        h1s = htags.get("h1") or []
+        content = meta.get("content") or {}
+        row = {c: "" for c in PAGE_COLS}
+        row.update(url=p.get("url", ""), status=p.get("status_code", ""), final_url=p.get("url", ""), content_type=(p.get("media_type") or ""),
+                   size_bytes=p.get("size", ""), response_ms=int((p.get("total_transition_time") or p.get("fetch_time") and 0) or 0) if isinstance(p.get("total_transition_time"), (int, float)) else "",
+                   depth=p.get("click_depth", ""), inlinks=meta.get("internal_links_count", ""), title=meta.get("title") or "", title_len=len(meta.get("title") or ""),
+                   meta_description=meta.get("description") or "", meta_description_len=len(meta.get("description") or ""), h1=" | ".join(h1s), h1_count=len(h1s),
+                   h2_count=len(htags.get("h2") or []), canonical=meta.get("canonical") or "", meta_robots=(meta.get("meta_robots") or ""),
+                   images=meta.get("images_count", ""), images_missing_alt=meta.get("images_without_alt_count", "") if "images_without_alt_count" in meta else "",
+                   internal_links=meta.get("internal_links_count", ""), external_links=meta.get("external_links_count", ""),
+                   word_count=content.get("plain_text_word_count", ""), indexable="no" if not checks.get("is_https", True) and False else ("yes" if p.get("status_code") == 200 and not (meta.get("meta_robots") and "noindex" in str(meta.get("meta_robots")).lower()) else "no"),
+                   found_on="dataforseo")
+        row["url_issues"] = "" if checks.get("seo_friendly_url", True) else "unfriendly"
+        pages.append(row)
+        for flag, value in checks.items():
+            # "*_check" flags and seo_friendly_url are PASS indicators: true = fine, false = problem.
+            if flag in DFS_PASS_FLAGS:
+                if value is False:
+                    cat, iss, sev = DFS_PASS_FLAGS[flag]
+                    add(row["url"], cat, iss, sev)
+                continue
+            if not value:
+                continue
+            if flag in DFS_IGNORE:
+                continue
+            m = DFS_CHECK_MAP.get(flag)
+            if m is None:
+                add(row["url"], "dataforseo", flag, "info")
+                continue
+            cat, iss, sev = m
+            add(row["url"], cat, iss, sev)
+    for it in dup_title:
+        for pg in it.get("pages") or []:
+            add(pg.get("url", ""), "title", "duplicate", "medium", f"{it.get('total_count', '')} pages: {str(it.get('accumulator', ''))[:80]}")
+    for it in dup_desc:
+        for pg in it.get("pages") or []:
+            add(pg.get("url", ""), "meta description", "duplicate", "medium", f"{it.get('total_count', '')} pages")
+    for it in redirects:
+        chain = it.get("chain") or []
+        add((chain[0] if chain else it.get("url", "")) if isinstance(chain[0] if chain else "", str) else "", "response", "redirect chain", "medium", " > ".join(str(c) for c in chain)[:200])
+    for it in nonidx:
+        add(it.get("url", ""), "indexability", f"non-indexable ({it.get('reason', '')})", "info")
+    for it in broken_res:
+        add(it.get("url", ""), "resources", f"broken resource ({it.get('resource_type', '')}) {it.get('status_code', '')}", "medium")
+    return pages, issues
+
+
+# ---------------------------------------------------------------- main
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="seo-audit", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=VERSION)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("crawl", help="crawl with the built-in crawler")
+    p.add_argument("url"); p.add_argument("--out", required=True)
+    p.add_argument("--max-pages", type=int, default=500); p.add_argument("--depth", type=int, default=10)
+    p.add_argument("--workers", type=int, default=6); p.add_argument("--delay", type=float, default=0.0)
+    p.add_argument("--timeout", type=float, default=20.0)
+    p.add_argument("--sitemap", default="auto", help="auto | none | URL of a sitemap")
+    p.add_argument("--alias", action="append", help="host to treat as this site, e.g. --alias snusatlas.com when crawling a local copy")
+    p.add_argument("--no-seed-sitemap", dest="seed_sitemap", action="store_false", help="do not add sitemap URLs to the crawl queue")
+    p.add_argument("--no-check-unfetched", dest="check_unfetched", action="store_false", help="skip HEAD checks of linked but uncrawled URLs")
+    p.set_defaults(fn=crawl)
+    p = sub.add_parser("dataforseo", help="crawl with DataForSEO OnPage API (paid)")
+    p.add_argument("url"); p.add_argument("--out", required=True); p.add_argument("--max-pages", type=int, default=500)
+    p.add_argument("--js", action="store_true", help="enable JavaScript + browser rendering (10x price)")
+    p.add_argument("--crawl-delay", type=int, default=500, help="ms between hits (default 500)")
+    p.add_argument("--poll", type=int, default=20); p.add_argument("--wait-max", type=int, default=3600)
+    p.add_argument("--task-id", help="fetch results of an existing task instead of posting a new one")
+    p.add_argument("--raw", help="re-normalise from an existing dataforseo-raw.json (no API calls)")
+    p.set_defaults(fn=cmd_dataforseo)
+    p = sub.add_parser("compare", help="compare two result directories"); p.add_argument("a"); p.add_argument("b"); p.set_defaults(fn=cmd_compare)
+    p = sub.add_parser("report", help="regenerate report.md"); p.add_argument("dir"); p.set_defaults(fn=cmd_report)
+    a = ap.parse_args()
+    a.fn(a)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
