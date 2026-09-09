@@ -70,6 +70,7 @@ class PageParser(HTMLParser):
         self.resources: list[str] = []      # src/href of scripts, styles, images, iframes
         self._stack: list[str] = []
         self._in_title = False
+        self._title_seen = False
         self._in_jsonld = False
         self._cur_heading = None
         self._skip = 0  # inside script/style/noscript
@@ -79,7 +80,10 @@ class PageParser(HTMLParser):
         if tag == "html" and a.get("lang"):
             self.lang = a["lang"]
         elif tag == "title":
-            self._in_title = True
+            # only the document title: ignore <title> inside <svg> and any second <title>
+            if not self._skip and not self._title_seen:
+                self._in_title = True
+                self._title_seen = True
         elif tag == "meta":
             self.metas.append(a)
         elif tag == "link":
