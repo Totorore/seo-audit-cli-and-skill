@@ -2,14 +2,14 @@
 name: seo-audit
 description: >-
   Run an on-site (on-page/technical) SEO audit of a whole website with the seo-audit CLI and turn the
-  findings into a prioritised, actionable report in Swedish. Use for "gör en SEO-koll", "on-page audit",
+  findings into a prioritised, actionable report in the user's language. Use for "gör en SEO-koll", "on-page audit",
   "varför rankar vi inte", or before/after a site launch. Works on public sites (own crawler or DataForSEO)
   and on local/private copies (own crawler).
 ---
 
 # seo-audit
 
-CLI `seo-audit` (source `~/vajbkodning/seo-audit-cli-and-skill`). Standard library, no browser. It produces
+CLI `seo-audit` (source: github.com/Totorore/seo-audit-cli-and-skill). Standard library, no browser. It produces
 data; you produce judgement. Run it through the shell; never crawl by hand with curl.
 
 ## Step 1: choose the engine and crawl
@@ -23,7 +23,7 @@ seo-audit crawl https://example.com/ --out out/example --max-pages 500 --workers
 seo-audit crawl http://127.0.0.1:4321/ --out out/example-local --alias example.com
 
 # Public site, DataForSEO OnPage API (paid: ~0.05 USD per 100 pages; --js is 10x). Slower (minutes),
-# but adds their 60+ checks, redirect chains, broken resources, on-page score. Use when Tore asks for
+# but adds their 60+ checks, redirect chains, broken resources, on-page score. Use when the user asks for
 # a "full" audit or for a second opinion; report the cost.
 seo-audit dataforseo https://example.com/ --out out/example-dfs --max-pages 500
 ```
@@ -43,7 +43,7 @@ other did not.
 - Open three to five representative pages in the browser-equivalent (`curl -s URL | head`) to see what the
   numbers mean in context. A "title over 60 characters" on 400 pages is usually one template, not 400 problems.
 
-## Step 3: write the report (Swedish, for Tore)
+## Step 3: write the report (in the user's language)
 
 Structure, in this order:
 
@@ -67,5 +67,5 @@ Rules of judgement:
 ## Money and etiquette
 
 - The own crawler is free; be polite on other people's sites (`--delay 0.2`, `--workers 2`) and never crawl
-  a site Tore does not own or has permission to audit.
+  a site the user does not own or have permission to audit.
 - DataForSEO costs money; `--max-pages` caps it. Report `cost_usd`. Never use `--js` without a reason.

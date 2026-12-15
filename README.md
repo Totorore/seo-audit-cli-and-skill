@@ -6,18 +6,19 @@ works on local and private sites) and DataForSEO's OnPage API (paid, public site
 delegated to an agent (Codex or Claude Code) that turns the data into a prioritised report.
 
 ```
-$ seo-audit crawl https://snusatlas.com/ --out out/snusatlas --max-pages 500
+$ seo-audit crawl https://example.com/ --out out/example --max-pages 500
 crawled 421 pages
-wrote out/snusatlas/pages.csv (421 rows), issues.csv (529 rows), summary.json, report.md
+wrote out/example/pages.csv (421 rows), issues.csv (529 rows), summary.json, report.md
 issues: high=0 medium=0 low=436 info=93
 ```
 
 ## Install
 
 ```bash
-git clone git@github.com:Totorore/seo-audit-cli-and-skill.git
+git clone https://github.com/Totorore/seo-audit-cli-and-skill.git
 ln -sf "$PWD/seo-audit-cli-and-skill/bin/seo-audit" ~/.local/bin/seo-audit
-ln -sfn "$PWD/seo-audit-cli-and-skill/skill/seo-audit" ~/.claude/skills/seo-audit
+ln -sfn "$PWD/seo-audit-cli-and-skill/skill/seo-audit" ~/.claude/skills/seo-audit   # Claude Code
+ln -sfn "$PWD/seo-audit-cli-and-skill/skill/seo-audit" ~/.codex/skills/seo-audit    # Codex
 # DataForSEO engine only: export DATAFORSEO_LOGIN=... DATAFORSEO_PASSWORD=...
 ```
 
@@ -67,3 +68,7 @@ bin/seo-audit              the CLI
 skill/seo-audit/SKILL.md   the agent skill (how to run and how to write the report)
 tests/smoke.sh             crawl test against a local static site
 ```
+
+## License
+
+MIT, see LICENSE. The crawler respects robots.txt; only audit sites you own or have permission to audit.
