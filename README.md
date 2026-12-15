@@ -71,4 +71,4 @@ tests/smoke.sh             crawl test against a local static site
 
 ## License
 
-MIT, see LICENSE. The crawler respects robots.txt; only audit sites you own or have permission to audit.
+MIT, see LICENSE. Built by [Tore Friskopp](https://torefx.com/). The crawler respects robots.txt; only audit sites you own or have permission to audit.
